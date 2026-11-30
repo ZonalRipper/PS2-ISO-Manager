@@ -7,7 +7,7 @@ import tempfile
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
-from ps2_utility.core import format_size
+from ps2_utility.core import format_size, to_ascii_safe, AnsiSafeFile
 
 MAX_APA_SAFE_BYTES = 2_200_000_000_000  # ~2 TB (PS2 APA 48-bit LBA practical limit)
 
@@ -80,12 +80,103 @@ def hdd_to_physical_drive(hdd_device: str) -> str:
 
 
 def sanitize_hdl_title(title: str, fallback: str = "PS2 Game") -> str:
-    """Sanitize a game title for HDL APA partition headers (max 160 chars, no quotes/newlines)."""
-    cleaned = re.sub(r'[\r\n\t"\x00-\x1f]', ' ', title or '')
+    """Sanitize a game title for HDL APA partition headers (pure printable ASCII, max 64 chars)."""
+    cleaned = to_ascii_safe(title or "")
+    cleaned = re.sub(r'["\\/*?<>|]+', ' ', cleaned)
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
     if not cleaned:
-        cleaned = fallback
-    return cleaned[:160]
+        cleaned = to_ascii_safe(fallback) or "PS2 Game"
+    return cleaned[:64]
+
+
+def parse_cdvd_info2_output(output: str) -> Dict:
+    """Parse `hdl_dump.exe cdvd_info2 <iso> --csv` (or text) output into media type & startup ELF."""
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # CSV format from hdl_dump: "%s%s;%luKB;%s;%s" -> e.g. "DVD;4194304KB;OKAMI;SLUS_211.15" or "dual-layer DVD;..."
+        if ";" in line:
+            parts = line.split(";", 3)
+            if len(parts) == 4:
+                media_raw = parts[0].strip().upper()
+                if "CD" in media_raw or "DVD" in media_raw:
+                    is_cd = ("CD" in media_raw) and ("DVD" not in media_raw)
+                    is_dl = "DUAL" in media_raw
+                    size_str = parts[1].strip().upper().replace("KB", "").strip()
+                    size_kb = int(size_str) if size_str.isdigit() else 0
+                    vol_label = parts[2].strip()
+                    startup = parts[3].strip().upper()
+                    return {
+                        "ok": True,
+                        "media": "CD" if is_cd else "DVD",
+                        "is_cd": is_cd,
+                        "is_dual_layer": is_dl,
+                        "size_kb": size_kb,
+                        "volume_label": vol_label,
+                        "startup": startup,
+                    }
+        # Text fallback: '%s%s %luKB "%s" "%s"'
+        m = re.match(r'^(dual-layer\s+)?(CD|DVD)\s+(\d+)\s*KB\s+"([^"]*)"\s+"([^"]*)"', line, re.IGNORECASE)
+        if m:
+            is_dl = bool(m.group(1))
+            media = m.group(2).upper()
+            return {
+                "ok": True,
+                "media": media,
+                "is_cd": media == "CD",
+                "is_dual_layer": is_dl,
+                "size_kb": int(m.group(3)),
+                "volume_label": m.group(4).strip(),
+                "startup": m.group(5).strip().upper(),
+            }
+    return {"ok": False, "media": "", "is_cd": False, "is_dual_layer": False, "size_kb": 0, "volume_label": "", "startup": ""}
+
+
+def probe_iso_with_hdl_dump(hdl_dump_exe: str, iso_path: str) -> Dict:
+    """Run `hdl_dump.exe cdvd_info2 <iso> --csv` to get authoritative CD/DVD media type & SYSTEM.CNF startup ELF."""
+    if not hdl_dump_exe or not os.path.exists(hdl_dump_exe) or not iso_path or not os.path.exists(iso_path):
+        return {"ok": False, "media": "", "is_cd": False, "is_dual_layer": False, "size_kb": 0, "volume_label": "", "startup": ""}
+    try:
+        with AnsiSafeFile(iso_path) as safe_iso:
+            proc = subprocess.run(
+                [hdl_dump_exe, "cdvd_info2", safe_iso, "--csv"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                cwd=tempfile.gettempdir(),
+                env=_hdl_env(),
+                creationflags=_creationflags(),
+            )
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            info = parse_cdvd_info2_output(combined)
+            info["raw_output"] = combined.strip()
+            info["returncode"] = proc.returncode
+            return info
+    except Exception as e:
+        return {"ok": False, "media": "", "is_cd": False, "is_dual_layer": False, "size_kb": 0, "volume_label": "", "startup": "", "error": str(e)}
+
+
+def run_hdl_diag(hdl_dump_exe: str, hdd_device: str) -> Tuple[bool, str]:
+    """Run `hdl_dump.exe diag <device>` to check APA partition chain integrity."""
+    dev = (hdd_device or "").strip().lower()
+    hdd_to_physical_drive(dev)
+    if not hdl_dump_exe or not os.path.exists(hdl_dump_exe):
+        return False, "hdl_dump.exe not found."
+    try:
+        proc = subprocess.run(
+            [hdl_dump_exe, "diag", dev],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=tempfile.gettempdir(),
+            env=_hdl_env(),
+            creationflags=_creationflags(),
+        )
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return proc.returncode == 0, out
+    except Exception as e:
+        return False, str(e)
 
 
 def sanitize_pfs_token(name: str) -> str:
@@ -976,11 +1067,17 @@ def format_drive_to_pfs(
             return False, f"APA format succeeded, but +OPL partition setup failed: {out_opl}"
         emit(f"[SUCCESS] +OPL ({opl_size_mb} MB) formatted with ART/, CFG/, VMC/, CHT/, THM/, and APPS/!")
 
-    # Step 4: Verify drive is now recognized as a PS2 APA HDD
-    emit(f"[VERIFY] Verifying {dev} with hdl_dump & pfsshell...")
+    # Step 4: Verify drive is now recognized as a PS2 APA HDD & check APA chain via hdl_dump diag
+    emit(f"[VERIFY] Verifying {dev} with hdl_dump diag & pfsshell...")
     time.sleep(0.5)
     has_opl, part_names, _, _ = list_pfs_partitions(pfsshell_exe, dev)
     emit(f"[SUCCESS] Verified {dev}: {len(part_names)} APA partition(s) detected ({', '.join(part_names[:8])}).")
+    if hdl_dump_exe and os.path.exists(hdl_dump_exe):
+        ok_diag, diag_out = run_hdl_diag(hdl_dump_exe, dev)
+        if ok_diag:
+            emit(f"[SUCCESS] hdl_dump diag passed: {diag_out or 'APA partition chain is healthy.'}")
+        else:
+            emit(f"[WARNING] hdl_dump diag reported issues: {diag_out}. For problematic 1TB+/SMR drives, formatting natively on PS2 via wLaunchELF HDDManager is recommended.")
     if create_opl and not has_opl:
         emit("[WARNING] +OPL partition was not immediately listed — try rescanning in PFS Drive Browser.")
     return True, ""

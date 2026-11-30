@@ -29,6 +29,8 @@ import uvicorn
 from ps2_utility.core import (
     extract_game_id,
     format_size,
+    to_ascii_safe,
+    AnsiSafeFile,
     resource_path,
     get_drive_info,
     split_iso_to_ul,
@@ -44,6 +46,7 @@ from ps2_utility.pfs import (
     is_pfs_target,
     sanitize_hdl_title,
     sanitize_pfs_token,
+    probe_iso_with_hdl_dump,
     query_ps2_hdd_drives,
     inspect_ps2_hdd,
     pfs_list_dir,
@@ -114,20 +117,37 @@ ILLEGAL_FS_CHARS = re.compile(r'[\\/*?:"<>|]')
 RENAMEABLE_EXTS = ('.iso', '.zso', '.chd')
 
 def lookup_title(clean_id):
-    """Database title made safe for a filename, or "" if the ID isn't in the database."""
+    """Database title transliterated to pure printable ASCII and safe for Windows/OPL/APA, or ''."""
     if not clean_id:
         return ""
-    return ILLEGAL_FS_CHARS.sub("", game_db.get(clean_id, "")).strip()
+    raw_title = game_db.get(clean_id, "")
+    ascii_title = to_ascii_safe(raw_title)
+    return ILLEGAL_FS_CHARS.sub("", ascii_title).strip()
 
 def build_rename_target(fpath, clean_id, raw_id, include_id):
-    """Full path the file should be renamed to, or None if it should be left alone."""
+    """Full path the file should be renamed to (canonical OPL underscore format, pure ASCII), or None."""
     ext = os.path.splitext(fpath)[1].lower()
     title = lookup_title(clean_id)
     if not raw_id or not title or ext not in RENAMEABLE_EXTS:
         return None
-    display_id = raw_id.replace('_', '-')
-    new_name = f"{title} [{display_id}]{ext}" if include_id else f"{title}{ext}"
+    # Preserve canonical Sony/OPL underscore ID (e.g. SLUS_211.15.Okami.iso), never replace '_' with '-'
+    canon_id = raw_id.upper()
+    new_name = f"{canon_id}.{title}{ext}" if include_id else f"{title}{ext}"
     return os.path.join(os.path.dirname(fpath), new_name)
+
+
+def compute_dest_filename(fpath, clean_id, raw_id, enable_rename: bool, include_id: bool, ext_override: str = None) -> str:
+    """Compute the destination filename on USB/SMB OPL drive without ever mutating the source file."""
+    orig_name = os.path.basename(fpath)
+    orig_stem, orig_ext = os.path.splitext(orig_name)
+    ext = (ext_override or orig_ext).lower()
+    if enable_rename and raw_id and clean_id:
+        title = lookup_title(clean_id)
+        if title:
+            canon_id = raw_id.upper()
+            return f"{canon_id}.{title}{ext}" if include_id else f"{title}{ext}"
+    safe_stem = ILLEGAL_FS_CHARS.sub("", to_ascii_safe(orig_stem)).strip() or orig_stem
+    return f"{safe_stem}{ext}"
 
 
 def evaluate_rename(fpath, clean_id, raw_id, include_id):
@@ -374,7 +394,7 @@ def build_default_cfg_for_game(raw_id: str, clean_id: str = "", existing: dict =
     base = dict(existing or {})
     base["CfgVersion"] = base.get("CfgVersion", "8")
     base["$ConfigSource"] = base.get("$ConfigSource", "1")
-    base["Title"] = base.get("Title") or game_db.get(clean_id) or raw_id.replace('_', '-')
+    base["Title"] = base.get("Title") or to_ascii_safe(game_db.get(clean_id, "")) or raw_id
     dev = format_meta_field(db_info.get("developer"), "")
     pub = format_meta_field(db_info.get("publisher"), "")
     genre = format_meta_field(db_info.get("genre"), "")
@@ -2312,38 +2332,15 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
                     session.logs.append(f"[ERROR] {e}")
 
         if not session.cancel_requested:
-            session.logs.append("--- Step 3: Renaming & Standardizing Files ---")
-            await asyncio.sleep(0.1)
-            renamed_files = []
-            for fpath in processed_files:
-                await asyncio.sleep(0.01)
-                if session.cancel_requested: break
-                if not os.path.exists(fpath): continue
-                
-                loop = asyncio.get_running_loop()
-                clean_id, raw_id = await loop.run_in_executor(None, extract_game_id, fpath)
-                
-                if config.enable_rename:
-                    op_status, new_path, detail = evaluate_rename(fpath, clean_id, raw_id, config.rename_id)
-                    if op_status == "rename":
-                        new_name = os.path.basename(new_path)
-                        try:
-                            os.rename(fpath, new_path)
-                            session.logs.append(f"Renamed: {os.path.basename(fpath)} -> {new_name}")
-                            await asyncio.sleep(0.1)
-                            fpath = new_path
-                        except Exception as e:
-                            session.logs.append(f"[ERROR] Rename failed: {e}")
-                    elif op_status == "already_named":
-                        session.logs.append(f"[SKIP] {os.path.basename(fpath)}: Already matches standard name.")
-                    elif op_status == "conflict":
-                        session.logs.append(f"[SKIP] Not renaming {os.path.basename(fpath)}: {detail}.")
-                    else:
-                        session.logs.append(f"[SKIP] Not renaming {os.path.basename(fpath)}: {detail}.")
-                renamed_files.append(fpath)
-        else: renamed_files = processed_files
+            session.logs.append("--- Step 3: Scanning Game IDs & Planning Target Names (Source folder untouched) ---")
+            await asyncio.sleep(0.05)
+            renamed_files = [f for f in processed_files if os.path.exists(f)]
+        else:
+            renamed_files = processed_files
 
         final_games = []
+        zso_temp_dir = None
+        zso_orig_map = {}  # temp_zso_path -> original source fpath (for naming)
         if not session.cancel_requested:
             unique_renamed_files = list(dict.fromkeys(renamed_files))
             if is_pfs:
@@ -2353,10 +2350,11 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
                 session.logs.append("--- Step 4: Compressing Files to ZSO ---")
                 await asyncio.sleep(0.1)
                 if config.comp_choice == 'opl' and os.path.exists(ziso_exe):
+                    zso_temp_dir = tempfile.mkdtemp(prefix="ps2_zso_stage_")
                     total_orig_bytes = 0
                     total_comp_bytes = 0
                     comp_count = 0
-                    for fpath in unique_renamed_files:
+                    for idx_z, fpath in enumerate(unique_renamed_files):
                         if session.cancel_requested:
                             session.logs.append("[SYSTEM] ⚠️ Queue aborted by user (Compression stopped).")
                             break
@@ -2366,18 +2364,21 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
                         session.logs.append(f"Compressing: {os.path.basename(fpath)}...")
                         try:
                             orig_sz = os.path.getsize(fpath) if os.path.exists(fpath) else 0
-                            out_zso = await compress_iso_to_zso(fpath, session)
-                            if out_zso and os.path.exists(out_zso):
+                            out_zso = os.path.join(zso_temp_dir, f"game_{idx_z}.zso")
+                            with AnsiSafeFile(fpath) as safe_in:
+                                rc_c, canc_c = await run_tool([ziso_exe, "-c", "2", "-i", safe_in, "-o", out_zso], session, "ZISO", stream=True)
+                            if not canc_c and rc_c == 0 and os.path.exists(out_zso) and os.path.getsize(out_zso) > 0:
                                 zso_sz = os.path.getsize(out_zso)
                                 total_orig_bytes += orig_sz
                                 total_comp_bytes += zso_sz
                                 comp_count += 1
                                 saved = max(0, orig_sz - zso_sz)
                                 pct = round((saved / orig_sz) * 100, 1) if orig_sz > 0 else 0.0
-                                session.logs.append(f"[SUCCESS] Compressed to {os.path.basename(out_zso)} (saved {format_size(saved)}, -{pct}%)")
+                                session.logs.append(f"[SUCCESS] Compressed {os.path.basename(fpath)} to .ZSO (saved {format_size(saved)}, -{pct}%)")
+                                zso_orig_map[out_zso] = fpath
                                 final_games.append(out_zso)
-                                remove_quietly(fpath)
                             else:
+                                remove_quietly(out_zso)
                                 final_games.append(fpath)
                         except Exception as e:
                             session.logs.append(f"[ERROR] {e}"); final_games.append(fpath)
@@ -2388,7 +2389,8 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
                 else:
                     session.logs.append("--- Compression Skipped ---")
                     final_games = unique_renamed_files
-        else: final_games = renamed_files
+        else:
+            final_games = renamed_files
 
         if not session.cancel_requested and is_pfs:
             session.logs.append(f"--- Step 5: APA/PFS HDD Injection ({dst}) & +OPL Asset Upload ---")
@@ -2411,7 +2413,7 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
             seen_game_ids = set()
             unique_final_games = list(dict.fromkeys(final_games))
 
-            for fpath in unique_final_games:
+            for idx_pfs, fpath in enumerate(unique_final_games):
                 await asyncio.sleep(0.01)
                 if session.cancel_requested:
                     session.logs.append("[SYSTEM] ⚠️ Queue aborted by user (HDD injection stopped).")
@@ -2420,60 +2422,74 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
                     continue
 
                 clean_id, raw_id = await loop.run_in_executor(None, extract_game_id, fpath)
-                game_identifier = clean_id if clean_id else fpath
-                if game_identifier in seen_game_ids:
-                    continue
-                seen_game_ids.add(game_identifier)
-
-                if clean_id and (clean_id in installed_ids or (raw_id and raw_id in installed_ids)):
-                    session.logs.append(f"[SKIP] {os.path.basename(fpath)} ({raw_id}) is already installed on {dst}.")
-                    continue
 
                 inject_source = fpath
                 temp_iso_path = None
                 try:
-                    # Auto-decompress .ZSO to a temporary .ISO since HDL partitions require uncompressed ISO
+                    # Auto-decompress .ZSO to a pure-ASCII temporary .ISO since HDL partitions require uncompressed ISO
                     if fpath.lower().endswith('.zso'):
                         if not os.path.exists(ziso_exe):
                             session.logs.append(f"[ERROR] {os.path.basename(fpath)}: ziso.exe not found; cannot decompress .ZSO for APA/PFS install.")
                             continue
                         if not pfs_temp_iso_dir:
                             pfs_temp_iso_dir = tempfile.mkdtemp(prefix="ps2_pfs_zso_")
-                        temp_iso_path = os.path.join(pfs_temp_iso_dir, os.path.splitext(os.path.basename(fpath))[0] + ".iso")
+                        temp_iso_path = os.path.join(pfs_temp_iso_dir, f"inject_{idx_pfs}.iso")
                         session.logs.append(f"[ZISO] Decompressing {os.path.basename(fpath)} to temporary ISO for APA/PFS injection...")
-                        rc_z, canc_z = await run_tool([ziso_exe, "-i", fpath, "-o", temp_iso_path], session, "ZISO", stream=True)
+                        with AnsiSafeFile(fpath) as safe_zso:
+                            rc_z, canc_z = await run_tool([ziso_exe, "-i", safe_zso, "-o", temp_iso_path], session, "ZISO", stream=True)
                         if canc_z or rc_z != 0 or not os.path.exists(temp_iso_path) or os.path.getsize(temp_iso_path) == 0:
                             remove_quietly(temp_iso_path)
                             if not canc_z:
                                 session.logs.append(f"[ERROR] Failed decompressing {os.path.basename(fpath)} (exit code {rc_z}).")
                             continue
                         inject_source = temp_iso_path
-                        if not raw_id:
-                            clean_id, raw_id = await loop.run_in_executor(None, extract_game_id, inject_source)
 
                     if not inject_source.lower().endswith('.iso'):
                         session.logs.append(f"[SKIP] {os.path.basename(inject_source)}: Unsupported format for APA/PFS injection (expected .ISO).")
                         continue
 
+                    # Authoritative ISO probe via hdl_dump cdvd_info2 (real CD vs DVD media type & real SYSTEM.CNF BOOT2)
+                    probe = await loop.run_in_executor(None, probe_iso_with_hdl_dump, hdl_dump_exe, inject_source)
+                    verified_startup = probe.get("startup", "") if probe.get("ok") else ""
+                    if verified_startup:
+                        raw_id = verified_startup
+                        clean_id = re.sub(r'[_\-\.\s]', '', verified_startup).upper()
+                    elif not raw_id:
+                        clean_id, raw_id = await loop.run_in_executor(None, extract_game_id, inject_source)
+
+                    game_identifier = clean_id if clean_id else fpath
+                    if game_identifier in seen_game_ids:
+                        continue
+                    seen_game_ids.add(game_identifier)
+
+                    if clean_id and (clean_id in installed_ids or (raw_id and raw_id in installed_ids)):
+                        session.logs.append(f"[SKIP] {os.path.basename(fpath)} ({raw_id}) is already installed on {dst}.")
+                        continue
+
                     size_bytes = os.path.getsize(inject_source)
-                    is_cd = size_bytes < 700 * 1024 * 1024
+                    if probe.get("ok"):
+                        is_cd = bool(probe["is_cd"])
+                    else:
+                        is_cd = size_bytes < 700 * 1024 * 1024
                     inject_cmd = "inject_cd" if is_cd else "inject_dvd"
 
+                    # Clean ASCII title ONLY for APA HDL header (never append '[SLUS-xxx.xx]' into APA title)
                     db_title = lookup_title(clean_id)
                     if config.enable_rename and db_title:
-                        display_id = raw_id.replace('_', '-') if raw_id else ''
-                        raw_display = f"{db_title} [{display_id}]" if (config.rename_id and display_id) else db_title
+                        raw_display = db_title
                     else:
                         raw_display = os.path.splitext(os.path.basename(fpath))[0]
                     hdl_title = sanitize_hdl_title(raw_display, fallback=raw_id or "PS2 Game")
 
-                    cmd = [hdl_dump_exe, inject_cmd, dst, hdl_title, inject_source]
-                    if raw_id and raw_id != "Unknown":
-                        cmd.append(raw_id)
-                    cmd.append("*u4")
-
-                    session.logs.append(f"[HDL_DUMP] Injecting '{hdl_title}' ({'CD' if is_cd else 'DVD'}, {format_size(size_bytes)}) -> {dst}...")
-                    rc, cancelled = await run_tool(cmd, session, "HDL_DUMP", stream=True, env=hdl_env, cwd=pfs_stage_root)
+                    # Guarantee a 100% ASCII path (8.3 or zero-copy NTFS hardlink) so hdl_dump.exe never chokes on Unicode
+                    media_tag = f"{'CD' if is_cd else ('DVD-9' if probe.get('is_dual_layer') else 'DVD')}"
+                    session.logs.append(f"[HDL_DUMP] Injecting '{hdl_title}' ({media_tag}, startup={verified_startup or 'auto'}, {format_size(size_bytes)}) -> {dst}...")
+                    with AnsiSafeFile(inject_source) as safe_inject_path:
+                        cmd = [hdl_dump_exe, inject_cmd, dst, hdl_title, safe_inject_path]
+                        if verified_startup:
+                            cmd.append(verified_startup)
+                        cmd.append("*u4")
+                        rc, cancelled = await run_tool(cmd, session, "HDL_DUMP", stream=True, env=hdl_env, cwd=pfs_stage_root)
                     if cancelled:
                         session.logs.append("[SYSTEM] ⚠️ Injection aborted by user.")
                         break
@@ -2544,36 +2560,47 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
                     session.logs.append("[SYSTEM] ⚠️ Queue aborted by user (Push stopped).")
                     break
                 if not os.path.exists(fpath): continue
-                
+
+                orig_fpath = zso_orig_map.get(fpath, fpath)
                 loop = asyncio.get_running_loop()
-                clean_id, raw_id = await loop.run_in_executor(None, extract_game_id, fpath)
+                clean_id, raw_id = await loop.run_in_executor(None, extract_game_id, orig_fpath)
+                if not raw_id and orig_fpath != fpath:
+                    clean_id, raw_id = await loop.run_in_executor(None, extract_game_id, fpath)
                 
-                game_identifier = raw_id if raw_id else fpath
+                game_identifier = raw_id if raw_id else orig_fpath
                 if game_identifier in seen_game_ids: continue
                 seen_game_ids.add(game_identifier)
 
                 size_bytes = os.path.getsize(fpath)
-                subfolder = "CD" if size_bytes < 700 * 1024 * 1024 else "DVD"
-                dest_file = os.path.join(cd_p if subfolder == "CD" else dvd_p, os.path.basename(fpath))
+                out_ext = os.path.splitext(fpath)[1].lower()
+                dest_name = compute_dest_filename(orig_fpath, clean_id, raw_id, config.enable_rename, config.rename_id, ext_override=out_ext)
+                # Use hdl_dump cdvd_info2 for accurate CD vs DVD folder routing on .iso files
+                is_cd_route = size_bytes < 700 * 1024 * 1024
+                if orig_fpath.lower().endswith('.iso') and os.path.exists(hdl_dump_exe):
+                    probe_u = await loop.run_in_executor(None, probe_iso_with_hdl_dump, hdl_dump_exe, orig_fpath)
+                    if probe_u.get("ok"):
+                        is_cd_route = bool(probe_u["is_cd"])
+                subfolder = "CD" if is_cd_route else "DVD"
+                dest_file = os.path.join(cd_p if subfolder == "CD" else dvd_p, dest_name)
                 
                 if os.path.abspath(fpath) == os.path.abspath(dest_file):
-                    session.logs.append(f"Skipped {os.path.basename(fpath)} (already in destination).")
+                    session.logs.append(f"Skipped {dest_name} (already in destination).")
                     continue
                 if os.path.exists(dest_file):
-                    session.logs.append(f"[SKIP] {os.path.basename(fpath)} already exists in {subfolder}, not overwriting.")
+                    session.logs.append(f"[SKIP] {dest_name} already exists in {subfolder}, not overwriting.")
                     continue
                 free_bytes = shutil.disk_usage(os.path.dirname(dest_file)).free
                 if free_bytes < size_bytes:
-                    session.logs.append(f"[ERROR] Not enough space for {os.path.basename(fpath)}: needs {format_size(size_bytes)}, {format_size(free_bytes)} free.")
+                    session.logs.append(f"[ERROR] Not enough space for {dest_name}: needs {format_size(size_bytes)}, {format_size(free_bytes)} free.")
                     continue
 
                 try:
                     if is_fat32 and config.split_fat32 and size_bytes > FAT32_MAX_FILE and fpath.lower().endswith('.iso') and raw_id:
-                        game_title = lookup_title(clean_id) or os.path.splitext(os.path.basename(fpath))[0]
-                        session.logs.append(f"[FAT32] {os.path.basename(fpath)} is {format_size(size_bytes)} (>4GB limit). Splitting into USBUtil (ul.cfg) 1GB chunks...")
+                        game_title = lookup_title(clean_id) or to_ascii_safe(os.path.splitext(os.path.basename(orig_fpath))[0])
+                        session.logs.append(f"[FAT32] {dest_name} is {format_size(size_bytes)} (>4GB limit). Splitting into USBUtil (ul.cfg) 1GB chunks...")
                         num_parts = await loop.run_in_executor(None, split_iso_to_ul, fpath, dst, raw_id, game_title, None)
                         pushed += 1
-                        session.logs.append(f"[SUCCESS] Split {os.path.basename(fpath)} into {num_parts} ul.cfg part(s) on OPL Root.")
+                        session.logs.append(f"[SUCCESS] Split {dest_name} into {num_parts} ul.cfg part(s) on OPL Root.")
                     else:
                         part_file = dest_file + ".part"
                         try:
@@ -2583,7 +2610,7 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
                             remove_quietly(part_file)
                             raise
                         pushed += 1
-                        session.logs.append(f"Pushed {os.path.basename(fpath)} to {subfolder} folder.")
+                        session.logs.append(f"Pushed {dest_name} to {subfolder} folder.")
 
                     await asyncio.sleep(0.1)
                     if config.auto_cfg and raw_id and not session.cancel_requested:
@@ -2607,6 +2634,8 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
             shutil.rmtree(pfs_stage_root, ignore_errors=True)
         if pfs_temp_iso_dir and os.path.exists(pfs_temp_iso_dir):
             shutil.rmtree(pfs_temp_iso_dir, ignore_errors=True)
+        if zso_temp_dir and os.path.exists(zso_temp_dir):
+            shutil.rmtree(zso_temp_dir, ignore_errors=True)
         session.is_running = False
         is_running = False
 

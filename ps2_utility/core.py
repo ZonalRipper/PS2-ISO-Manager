@@ -6,7 +6,12 @@ import hashlib
 import shutil
 import struct
 import ctypes
+import unicodedata
 
+BOOT2_PATTERN = re.compile(
+    rb'BOOT2\s*=\s*cdrom0:[\\/]+(?:[^\s;\\/:]+[\\/]+)*([A-Z0-9]{4}_\d{3}\.\d{2})\s*;',
+    re.IGNORECASE,
+)
 BYTE_GAME_ID_PATTERN = re.compile(
     rb'[SBPM][LCEPAKOWV][USEIADM]S?_\d{3}\.\d{2}',
     re.IGNORECASE,
@@ -16,9 +21,123 @@ FILENAME_GAME_ID_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Explicit transliterations for characters that NFKD decomposition does not map to plain ASCII
+_ASCII_TRANSLIT = str.maketrans({
+    "Ō": "O", "ō": "o", "Ū": "U", "ū": "u", "Ā": "A", "ā": "a", "Ē": "E", "ē": "e", "Ī": "I", "ī": "i",
+    "Æ": "AE", "æ": "ae", "Œ": "OE", "œ": "oe", "Ø": "O", "ø": "o",
+    "ß": "ss", "Ł": "L", "ł": "l", "Đ": "D", "đ": "d", "Þ": "Th", "þ": "th",
+    "×": "x", "÷": "/", "²": "2", "³": "3", "¹": "1", "½": "1-2", "¼": "1-4", "¾": "3-4",
+    "™": "", "®": "", "©": "", "¿": "", "¡": "",
+    "–": "-", "—": "-", "‐": "-", "−": "-",
+    "‘": "'", "’": "'", "‚": "'", "“": '"', "”": '"', "„": '"', "…": "...",
+})
+
 MAX_SCAN_BYTES = 15 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
-OVERLAP_SIZE = 32
+OVERLAP_SIZE = 64
+
+
+def to_ascii_safe(text: str) -> str:
+    """Transliterate Unicode titles/filenames into clean printable 7-bit ASCII.
+
+    Prevents non-ASCII glyphs (e.g. 'Ōkami', 'Sébastien', 'Sega³') from breaking
+    Win32 ANSI CLI tools (hdl_dump, pfsshell, bchunk), OPL fonts, or APA headers.
+    """
+    if not text:
+        return ""
+    s = str(text).translate(_ASCII_TRANSLIT)
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.encode("ascii", "ignore").decode("ascii")
+    s = re.sub(r'[\x00-\x1f\x7f]+', ' ', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def get_ansi_safe_path(path: str) -> str:
+    """Return an ANSI-safe path for Win32 CLI binaries (uses 8.3 short path when path has non-ASCII chars)."""
+    if not path:
+        return path
+    if path.isascii() or os.name != "nt":
+        return path
+    if not os.path.exists(path):
+        return path
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        res = ctypes.windll.kernel32.GetShortPathNameW(ctypes.c_wchar_p(os.path.abspath(path)), buf, len(buf))
+        if 0 < res < len(buf) and buf.value:
+            return buf.value
+    except Exception:
+        pass
+    return path
+
+
+class AnsiSafeFile:
+    """Context manager guaranteeing a 100% ASCII file path for Win32 ANSI CLI tools (hdl_dump, ziso, bchunk).
+
+    Strategy:
+      1. If original path is already pure ASCII, yield it directly (zero overhead).
+      2. Try Windows 8.3 short path (`GetShortPathNameW`). If pure ASCII, yield it directly.
+      3. Otherwise create a zero-copy NTFS hardlink in a pure-ASCII temp dir on the same drive
+         (or temp copy if cross-volume / non-NTFS), and clean up automatically on exit.
+    """
+    def __init__(self, path: str):
+        self.orig_path = path
+        self.safe_path = path
+        self._cleanup_file = None
+        self._cleanup_dir = None
+
+    def __enter__(self) -> str:
+        if not self.orig_path or self.orig_path.isascii() or not os.path.isfile(self.orig_path):
+            return self.orig_path
+        short_p = get_ansi_safe_path(self.orig_path)
+        if short_p and short_p.isascii() and os.path.isfile(short_p):
+            self.safe_path = short_p
+            return self.safe_path
+        import tempfile
+        ext = os.path.splitext(self.orig_path)[1].lower()
+        ext_ascii = ext if ext.isascii() else ".iso"
+        # Try zero-copy hardlink on the same drive first (instant, 0 extra bytes)
+        src_drive = os.path.splitdrive(os.path.abspath(self.orig_path))[0]
+        tmp_base = tempfile.gettempdir()
+        tmp_drive = os.path.splitdrive(os.path.abspath(tmp_base))[0]
+        if tmp_base.isascii() and src_drive.lower() == tmp_drive.lower():
+            tdir = tempfile.mkdtemp(prefix="ps2_ascii_")
+            link_p = os.path.join(tdir, f"disc{ext_ascii}")
+            try:
+                os.link(self.orig_path, link_p)
+                self._cleanup_dir = tdir
+                self.safe_path = link_p
+                return self.safe_path
+            except OSError:
+                shutil.rmtree(tdir, ignore_errors=True)
+        # Fallback: hardlink in parent dir if parent dir is ASCII
+        parent = os.path.dirname(os.path.abspath(self.orig_path))
+        if parent.isascii():
+            link_p = os.path.join(parent, f".ps2_ascii_tmp_{os.getpid()}{ext_ascii}")
+            try:
+                os.link(self.orig_path, link_p)
+                self._cleanup_file = link_p
+                self.safe_path = link_p
+                return self.safe_path
+            except OSError:
+                pass
+        # Final fallback: copy to ASCII temp folder
+        tdir = tempfile.mkdtemp(prefix="ps2_ascii_")
+        copy_p = os.path.join(tdir, f"disc{ext_ascii}")
+        shutil.copy2(self.orig_path, copy_p)
+        self._cleanup_dir = tdir
+        self.safe_path = copy_p
+        return self.safe_path
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._cleanup_file and os.path.exists(self._cleanup_file):
+            try:
+                os.remove(self._cleanup_file)
+            except OSError:
+                pass
+        if self._cleanup_dir and os.path.exists(self._cleanup_dir):
+            shutil.rmtree(self._cleanup_dir, ignore_errors=True)
+        return False
 
 
 def resource_path(relative_path):
@@ -31,7 +150,8 @@ def resource_path(relative_path):
 
 
 def extract_game_id(file_path):
-    """Extract (clean_id, raw_id) from a PS2 disc image header or filename fallback."""
+    """Extract (clean_id, raw_id) prioritizing SYSTEM.CNF BOOT2 over raw-byte scan and filename fallback."""
+    fallback_raw = None
     try:
         with open(file_path, 'rb') as f:
             bytes_read = 0
@@ -42,14 +162,24 @@ def extract_game_id(file_path):
                     break
                 bytes_read += len(chunk)
                 buffer = tail + chunk
-                match = BYTE_GAME_ID_PATTERN.search(buffer)
-                if match:
-                    raw_id = match.group(0).decode('ascii', errors='ignore').upper()
+                # 1. Authoritative: parse SYSTEM.CNF BOOT2 = cdrom0:\SLUS_xxx.xx;1
+                m_boot = BOOT2_PATTERN.search(buffer)
+                if m_boot:
+                    raw_id = m_boot.group(1).decode('ascii', errors='ignore').upper()
                     clean_id = raw_id.replace('_', '').replace('.', '').replace('-', '').upper()
                     return clean_id, raw_id
+                # 2. Remember first generic serial match as fallback if BOOT2 isn't within scan window
+                if fallback_raw is None:
+                    match = BYTE_GAME_ID_PATTERN.search(buffer)
+                    if match:
+                        fallback_raw = match.group(0).decode('ascii', errors='ignore').upper()
                 tail = buffer[-OVERLAP_SIZE:]
     except Exception as e:
         print(f"Error scanning file headers: {e}")
+
+    if fallback_raw:
+        clean_id = fallback_raw.replace('_', '').replace('.', '').replace('-', '').upper()
+        return clean_id, fallback_raw
 
     filename = os.path.basename(file_path)
     match = FILENAME_GAME_ID_PATTERN.search(filename)

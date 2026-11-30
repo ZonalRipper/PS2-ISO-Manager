@@ -840,32 +840,35 @@
                         <!-- STEP 4: NAMING & GAME ID -->
                         <div id="wizard-step-4" class="wizard-step-panel hidden fade-slide flex-1 flex flex-col justify-center max-w-3xl w-full mx-auto">
                             <span class="text-xs font-mono font-bold text-purple-400 uppercase tracking-widest mb-2">Step 4 of 7 • Game Naming</span>
-                            <h2 class="text-2xl sm:text-3xl font-extrabold tracking-tight mb-2">Standardize your game names?</h2>
-                            <p class="text-sm text-sec mb-5">Match internal Sony serials against the 13,000+ PS2 database to replace messy filenames with clean official titles.</p>
+                            <h2 class="text-2xl sm:text-3xl font-extrabold tracking-tight mb-2">Standardize destination game names?</h2>
+                            <p class="text-sm text-sec mb-3">Match internal Sony serials against the 13,000+ PS2 database to use clean, pure-ASCII titles (e.g. <code class="font-mono">Okami</code> instead of <code class="font-mono">Ōkami</code>) without touching your source files.</p>
+                            <div class="mb-4 rounded-xl px-3.5 py-2 border border-emerald-400/35 bg-emerald-500/10 text-xs text-emerald-200 flex items-center gap-2">
+                                <span>🛡️</span><span><strong>Source files stay untouched:</strong> Auto Pilot never renames files in your Source folder—naming applies only to the destination drive or APA title.</span>
+                            </div>
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
                                 <div id="choice-rename-true" onclick="setWizardOption('enable_rename', true)" class="glass-choice">
                                     <div class="flex justify-between items-center mb-1.5"><span class="text-2xl">🏷️</span><span class="choice-indicator text-[10px] font-mono font-bold px-2.5 py-0.5 rounded-full border border-white/15">Recommended</span></div>
                                     <div class="font-bold text-base">Yes — Standardize Names</div>
-                                    <p class="text-xs text-sec mt-1">Uses clean official PS2 titles from the local database.</p>
+                                    <p class="text-xs text-sec mt-1">Uses clean ASCII official PS2 titles from the local database.</p>
                                 </div>
                                 <div id="choice-rename-false" onclick="setWizardOption('enable_rename', false)" class="glass-choice">
                                     <div class="flex justify-between items-center mb-1.5"><span class="text-2xl">📄</span><span class="choice-indicator text-[10px] font-mono font-bold px-2.5 py-0.5 rounded-full border border-white/15">Keep As-Is</span></div>
                                     <div class="font-bold text-base">No — Keep Original Names</div>
-                                    <p class="text-xs text-sec mt-1">Leaves filenames unchanged during transfer.</p>
+                                    <p class="text-xs text-sec mt-1">Preserves your exact original filenames on the destination drive.</p>
                                 </div>
                             </div>
                             <div id="wizard-rename-id-subpanel" class="glass-sub rounded-2xl p-4">
                                 <div class="text-xs font-bold mb-3 flex items-center justify-between">
-                                    <span>🔖 Include the Sony Game ID tag in the name?</span>
-                                    <span class="font-mono text-[10px] text-mut">Live Preview</span>
+                                    <span>🔖 Prefix filename with canonical OPL Game ID (<code class="font-mono text-sky-400">SLUS_xxx.xx</code>)?</span>
+                                    <span class="font-mono text-[10px] text-mut">Live Preview (USB / SMB)</span>
                                 </div>
                                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                                     <div id="choice-rename-id-true" onclick="setWizardOption('rename_id', true)" class="glass-choice !p-3.5">
-                                        <div class="flex justify-between items-center mb-1.5"><span class="font-bold text-xs">Yes — Include Game ID</span><span class="choice-indicator text-[10px] font-mono px-2 py-0.5 rounded-full border border-white/15">ID Tag</span></div>
-                                        <code id="wizard-preview-with-id" class="text-xs font-mono text-sky-400 block truncate">God of War [SCUS-97399].zso</code>
+                                        <div class="flex justify-between items-center mb-1.5"><span class="font-bold text-xs">Yes — OPL ID Prefix (Underscore)</span><span class="choice-indicator text-[10px] font-mono px-2 py-0.5 rounded-full border border-white/15">Classic OPL</span></div>
+                                        <code id="wizard-preview-with-id" class="text-xs font-mono text-sky-400 block truncate">SCUS_973.99.God of War.zso</code>
                                     </div>
                                     <div id="choice-rename-id-false" onclick="setWizardOption('rename_id', false)" class="glass-choice !p-3.5">
-                                        <div class="flex justify-between items-center mb-1.5"><span class="font-bold text-xs">No — Clean Title Only</span><span class="choice-indicator text-[10px] font-mono px-2 py-0.5 rounded-full border border-white/15">Clean</span></div>
+                                        <div class="flex justify-between items-center mb-1.5"><span class="font-bold text-xs">No — Clean Title Only</span><span class="choice-indicator text-[10px] font-mono px-2 py-0.5 rounded-full border border-white/15">OPL 1.0+</span></div>
                                         <code id="wizard-preview-without-id" class="text-xs font-mono text-emerald-400 block truncate">God of War.zso</code>
                                     </div>
                                 </div>
@@ -1344,8 +1347,9 @@
                                         <div class="text-sec mt-0.5">Recommended for NTFS/exFAT/FAT32 drives so Windows releases volume locks before APA initialization.</div>
                                     </div>
                                 </label>
-                                <div class="text-[11px] text-mut pt-1 border-t border-white/10">
-                                    Note: After formatting to APA/PFS, Windows Disk Management will show the drive as "Unallocated/RAW" — this is normal for PlayStation 2 drives.
+                                <div class="text-[11px] text-mut pt-1 border-t border-white/10 space-y-1">
+                                    <div>Note: After formatting, <code class="font-mono">hdl_dump diag</code> automatically verifies the APA chain. Windows Disk Management showing "Unallocated/RAW" is normal for PS2 drives.</div>
+                                    <div class="text-amber-300/85">Tip: When converting large 1 TB+ SMR or previously GPT/exFAT (Grimdoomer) drives back to APA, formatting natively on your PS2 via <strong>wLaunchELF HDDManager</strong> is recommended if <code class="font-mono">hdl_dump diag</code> reports any warnings.</div>
                                 </div>
                             </div>
                         </div>
@@ -1989,10 +1993,12 @@
             const autoArt = document.getElementById('auto_art').checked;
             const autoCfg = document.getElementById('auto_cfg').checked;
 
+            const isPfs = destMode === 'pfs';
             styleChoice('choice-keep-bin-false', !keepBin, 'cyan'); styleChoice('choice-keep-bin-true', keepBin, 'amber');
             styleChoice('choice-rename-true', enableRename, 'cyan'); styleChoice('choice-rename-false', !enableRename, 'amber');
             styleChoice('choice-rename-id-true', renameId, 'cyan'); styleChoice('choice-rename-id-false', !renameId, 'emerald');
-            document.getElementById('wizard-rename-id-subpanel').classList.toggle('hidden', !enableRename);
+            // On APA/PFS, Game ID is stored in the dedicated startup header (never appended to the APA title)
+            document.getElementById('wizard-rename-id-subpanel').classList.toggle('hidden', !enableRename || isPfs);
             styleChoice('choice-comp-opl', compChoice === 'opl', 'emerald'); styleChoice('choice-comp-skip', compChoice !== 'opl', 'cyan');
             styleChoice('choice-fat32-true', splitFat32, 'amber'); styleChoice('choice-fat32-false', !splitFat32, 'cyan');
             styleChoice('choice-art-true', autoArt, 'emerald'); styleChoice('choice-art-false', !autoArt, 'amber');
@@ -2017,13 +2023,12 @@
             }
             document.getElementById('wizard-bin-context-badge').textContent = (binC + chdC) > 0 ? `${binC} .BIN & ${chdC} .CHD detected` : 'No .BIN/.CHD in batch';
 
-            const ext = destMode === 'pfs' ? '' : (compChoice === 'opl' ? '.zso' : '.iso');
+            const ext = isPfs ? '' : (compChoice === 'opl' ? '.zso' : '.iso');
             const sample = currentFiles.find(f => f && f.clean_title && f.raw_id && f.raw_id !== 'Unknown');
-            const sTitle = sample ? sample.clean_title : 'God of War', sId = sample ? sample.raw_id.replace('_', '-') : 'SCUS-97399';
-            document.getElementById('wizard-preview-with-id').textContent = `${sTitle} [${sId}]${ext}`;
+            const sTitle = sample ? sample.clean_title : 'God of War', sId = sample ? sample.raw_id : 'SCUS_973.99';
+            document.getElementById('wizard-preview-with-id').textContent = `${sId}.${sTitle}${ext}`;
             document.getElementById('wizard-preview-without-id').textContent = `${sTitle}${ext}`;
 
-            const isPfs = destMode === 'pfs';
             document.getElementById('wizard-pfs-storage-notice').classList.toggle('hidden', !isPfs);
             document.getElementById('wizard-folder-storage-options').classList.toggle('hidden', isPfs);
             document.getElementById('wizard-step5-heading').textContent = isPfs ? 'APA / PFS Storage Format' : 'Compress ISOs to .ZSO?';
@@ -2034,7 +2039,7 @@
             setT('review-val-source', hasValidSource() ? `${currentFiles.length} games` : 'Not set');
             setT('review-val-dest', isPfs ? (selectedPfsDevice ? `APA/PFS (${selectedPfsDevice})` : 'Not set') : (document.getElementById('dest-path-display').textContent));
             setT('review-val-bin', keepBin ? 'Keep originals' : 'Clean up');
-            setT('review-val-naming', enableRename ? (renameId ? 'Title [ID]' : 'Title only') : 'Original');
+            setT('review-val-naming', enableRename ? (isPfs ? 'Clean ASCII APA Title' : (renameId ? 'ID.Title (OPL)' : 'Title only')) : 'Original');
             setT('review-val-storage', isPfs ? 'Raw .ISO (HDL)' : (compChoice === 'opl' ? '.ZSO' : '.ISO'));
             setT('review-val-extras', (autoArt && autoCfg) ? 'Art + CFG' : (autoArt ? 'Art only' : (autoCfg ? 'CFG only' : 'None')));
 
@@ -2230,9 +2235,9 @@
                 if (willComp) finalExt = '.zso';
                 let willRen = false, matched = false;
                 if (enRen && f.clean_id && f.clean_title) {
-                    const dId = f.raw_id.replace('_', '-');
-                    const cand = renId ? `${f.clean_title} [${dId}]${finalExt}` : `${f.clean_title}${finalExt}`;
-                    const pre = renId ? `${f.clean_title} [${dId}]${f.ext}` : `${f.clean_title}${f.ext}`;
+                    const canonId = f.raw_id;
+                    const cand = isPfs ? f.clean_title : (renId ? `${canonId}.${f.clean_title}${finalExt}` : `${f.clean_title}${finalExt}`);
+                    const pre = isPfs ? f.clean_title : (renId ? `${canonId}.${f.clean_title}${f.ext}` : `${f.clean_title}${f.ext}`);
                     if (pre === f.filename) matched = true; else willRen = true;
                     finalName = cand;
                 } else if (willComp && finalName.toLowerCase().endsWith('.iso')) finalName = finalName.replace(/\.iso$/i, '.zso');
@@ -2264,7 +2269,7 @@
             let parts = [];
             if (f.ext === '.bin' || f.ext === '.chd') parts.push(`convert from ${f.ext.toUpperCase()} to ISO`);
             if (isPfs && f.ext === '.zso') parts.push('auto-decompress ZSO to temp ISO');
-            if (enRen && f.clean_title) parts.push(`name as '${renId ? `${f.clean_title} [${f.raw_id.replace('_', '-')}]` : f.clean_title}'`);
+            if (enRen && f.clean_title) parts.push(isPfs ? `set APA title to '${f.clean_title}' (source file untouched)` : `save on destination as '${renId ? `${f.raw_id}.${f.clean_title}` : f.clean_title}' (source file untouched)`);
             if (!isPfs && comp === 'opl') parts.push('compress to .ZSO');
             parts.push(isPfs ? `inject onto ${selectedPfsDevice} via hdl_dump` : `copy to OPL DVD/CD folder`);
             if (document.getElementById('auto_art').checked) parts.push(isPfs ? 'upload artwork to +OPL/ART' : 'download artwork to ART/');
