@@ -1,10 +1,20 @@
-# 🫧 PS2 ISO Manager — Release v2.2 (APA / PFS & Naming Reliability Update)
+# 🫧 PS2 ISO Manager — Release v2.2.1 (Streaming Per-Game `.ZSO` Compression)
 
-**PS2 ISO Manager v2.2** is a major reliability update fixing critical real-world bugs reported for **Internal PS2 HDD (APA / PFS)** installations, **source file safety**, **non-ASCII game titles**, and **OPL Game ID formatting**.
+**PS2 ISO Manager v2.2.1** is a focused storage-safety improvement for Auto Pilot `.ZSO` compression on USB / exFAT / SMB drives, building on all the APA/PFS and naming reliability fixes from v2.2.
 
 ---
 
-## 🛠️ Critical Fixes in v2.2
+## ✨ What's New in v2.2.1
+
+### 🗜️ Per-Game `.ZSO` Compression & Immediate Temp Cleanup
+- **Previously (v2.2):** Auto Pilot compressed **every** `.ISO` in the batch into `%TEMP%\ps2_zso_stage_*` before copying any of them to the OPL drive—meaning a large folder of games could fill up a user's `C:` drive before transfers even started.
+- **Now (v2.2.1):** Auto Pilot **compresses, copies to OPL (`CD/` or `DVD/`), and immediately deletes the temporary `.ZSO` one game at a time**, so `%TEMP%` only ever holds a single game at once.
+- **Skips Already-Installed Games Before Compressing:** If the target `.ZSO` already exists in the OPL `CD/` or `DVD/` folder, Auto Pilot skips it immediately without wasting CPU or temp space compressing it first.
+- **Safe Fallback:** If `ziso.exe` fails on a disc, the partial temp file is removed cleanly and Auto Pilot falls back to copying the original `.ISO` with its proper `.iso` filename.
+
+---
+
+## 🛠️ Included from v2.2 (APA / PFS & Naming Reliability)
 
 ### 1. Read-Only Source Folder Guarantee (No More In-Place Source Renaming!)
 - **Fixed:** Auto Pilot previously ran `os.rename()` directly on files inside your **Source Folder** before copying to USB/SMB or injecting to APA/PFS—and deleted source `.iso` files when `.ZSO` compression was enabled.
@@ -30,4 +40,4 @@
 1. Download **`PS2-ISO-Manager.exe`** from the Assets section below *(and optionally verify against `PS2-ISO-Manager.exe.sha256` using `Get-FileHash .\PS2-ISO-Manager.exe -Algorithm SHA256`)*.
 2. Double-click `PS2-ISO-Manager.exe` to launch—no Python installation or external dependencies required.
 3. **Windows SmartScreen Note:** Until open-source code signing via SignPath Foundation is active, Windows may show *"Windows protected your PC"* on first run. Click **More info → Run anyway** (or verify the SHA-256 checksum / build from source).
-4. Existing **v2.1.1** users can update automatically in one click via the built-in GitHub Auto-Updater!
+4. Existing **v2.1.1 / v2.2** users can update automatically in one click via the built-in GitHub Auto-Updater!

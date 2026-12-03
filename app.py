@@ -2340,55 +2340,15 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
 
         final_games = []
         zso_temp_dir = None
-        zso_orig_map = {}  # temp_zso_path -> original source fpath (for naming)
         if not session.cancel_requested:
             unique_renamed_files = list(dict.fromkeys(renamed_files))
             if is_pfs:
                 session.logs.append("--- Step 4: APA/PFS Format Check (.ZSO skipped — raw .ISO required) ---")
-                final_games = unique_renamed_files
+            elif config.comp_choice == 'opl' and os.path.exists(ziso_exe):
+                session.logs.append("--- Step 4: Streaming .ZSO Compression Enabled (1 game staged in temp at a time) ---")
             else:
-                session.logs.append("--- Step 4: Compressing Files to ZSO ---")
-                await asyncio.sleep(0.1)
-                if config.comp_choice == 'opl' and os.path.exists(ziso_exe):
-                    zso_temp_dir = tempfile.mkdtemp(prefix="ps2_zso_stage_")
-                    total_orig_bytes = 0
-                    total_comp_bytes = 0
-                    comp_count = 0
-                    for idx_z, fpath in enumerate(unique_renamed_files):
-                        if session.cancel_requested:
-                            session.logs.append("[SYSTEM] ⚠️ Queue aborted by user (Compression stopped).")
-                            break
-                        if not fpath.lower().endswith('.iso'):
-                            final_games.append(fpath)
-                            continue
-                        session.logs.append(f"Compressing: {os.path.basename(fpath)}...")
-                        try:
-                            orig_sz = os.path.getsize(fpath) if os.path.exists(fpath) else 0
-                            out_zso = os.path.join(zso_temp_dir, f"game_{idx_z}.zso")
-                            with AnsiSafeFile(fpath) as safe_in:
-                                rc_c, canc_c = await run_tool([ziso_exe, "-c", "2", "-i", safe_in, "-o", out_zso], session, "ZISO", stream=True)
-                            if not canc_c and rc_c == 0 and os.path.exists(out_zso) and os.path.getsize(out_zso) > 0:
-                                zso_sz = os.path.getsize(out_zso)
-                                total_orig_bytes += orig_sz
-                                total_comp_bytes += zso_sz
-                                comp_count += 1
-                                saved = max(0, orig_sz - zso_sz)
-                                pct = round((saved / orig_sz) * 100, 1) if orig_sz > 0 else 0.0
-                                session.logs.append(f"[SUCCESS] Compressed {os.path.basename(fpath)} to .ZSO (saved {format_size(saved)}, -{pct}%)")
-                                zso_orig_map[out_zso] = fpath
-                                final_games.append(out_zso)
-                            else:
-                                remove_quietly(out_zso)
-                                final_games.append(fpath)
-                        except Exception as e:
-                            session.logs.append(f"[ERROR] {e}"); final_games.append(fpath)
-                    if comp_count > 0 and total_orig_bytes > 0:
-                        total_saved = max(0, total_orig_bytes - total_comp_bytes)
-                        total_pct = round((total_saved / total_orig_bytes) * 100, 1)
-                        session.logs.append(f"[SUCCESS] 💾 Total Storage Saved: {format_size(total_saved)} ({total_pct}% reduction across {comp_count} game(s))")
-                else:
-                    session.logs.append("--- Compression Skipped ---")
-                    final_games = unique_renamed_files
+                session.logs.append("--- Step 4: Compression Skipped ---")
+            final_games = unique_renamed_files
         else:
             final_games = renamed_files
 
@@ -2553,78 +2513,137 @@ async def queue_worker(session_id: str, config: RunQueueRequest):
             dest_drive_info = get_drive_info(dst)
             is_fat32 = (dest_drive_info.get("fs_type") == "FAT32")
             FAT32_MAX_FILE = 4 * 1024 * 1024 * 1024 - 1
-            
-            for fpath in unique_final_games:
+
+            do_zso_compress = (config.comp_choice == 'opl' and os.path.exists(ziso_exe))
+            total_orig_bytes = 0
+            total_comp_bytes = 0
+            comp_count = 0
+
+            for idx_g, orig_fpath in enumerate(unique_final_games):
                 await asyncio.sleep(0.01)
                 if session.cancel_requested:
                     session.logs.append("[SYSTEM] ⚠️ Queue aborted by user (Push stopped).")
                     break
-                if not os.path.exists(fpath): continue
+                if not os.path.exists(orig_fpath):
+                    continue
 
-                orig_fpath = zso_orig_map.get(fpath, fpath)
                 loop = asyncio.get_running_loop()
                 clean_id, raw_id = await loop.run_in_executor(None, extract_game_id, orig_fpath)
-                if not raw_id and orig_fpath != fpath:
-                    clean_id, raw_id = await loop.run_in_executor(None, extract_game_id, fpath)
-                
+
                 game_identifier = raw_id if raw_id else orig_fpath
-                if game_identifier in seen_game_ids: continue
+                if game_identifier in seen_game_ids:
+                    continue
                 seen_game_ids.add(game_identifier)
 
-                size_bytes = os.path.getsize(fpath)
-                out_ext = os.path.splitext(fpath)[1].lower()
-                dest_name = compute_dest_filename(orig_fpath, clean_id, raw_id, config.enable_rename, config.rename_id, ext_override=out_ext)
+                orig_size_bytes = os.path.getsize(orig_fpath)
+                will_compress = do_zso_compress and orig_fpath.lower().endswith('.iso')
+                planned_ext = ".zso" if will_compress else os.path.splitext(orig_fpath)[1].lower()
+                dest_name = compute_dest_filename(orig_fpath, clean_id, raw_id, config.enable_rename, config.rename_id, ext_override=planned_ext)
+
                 # Use hdl_dump cdvd_info2 for accurate CD vs DVD folder routing on .iso files
-                is_cd_route = size_bytes < 700 * 1024 * 1024
+                is_cd_route = orig_size_bytes < 700 * 1024 * 1024
                 if orig_fpath.lower().endswith('.iso') and os.path.exists(hdl_dump_exe):
                     probe_u = await loop.run_in_executor(None, probe_iso_with_hdl_dump, hdl_dump_exe, orig_fpath)
                     if probe_u.get("ok"):
                         is_cd_route = bool(probe_u["is_cd"])
                 subfolder = "CD" if is_cd_route else "DVD"
-                dest_file = os.path.join(cd_p if subfolder == "CD" else dvd_p, dest_name)
-                
-                if os.path.abspath(fpath) == os.path.abspath(dest_file):
+                dest_dir = cd_p if subfolder == "CD" else dvd_p
+                dest_file = os.path.join(dest_dir, dest_name)
+
+                if os.path.abspath(orig_fpath) == os.path.abspath(dest_file):
                     session.logs.append(f"Skipped {dest_name} (already in destination).")
                     continue
                 if os.path.exists(dest_file):
                     session.logs.append(f"[SKIP] {dest_name} already exists in {subfolder}, not overwriting.")
                     continue
-                free_bytes = shutil.disk_usage(os.path.dirname(dest_file)).free
-                if free_bytes < size_bytes:
-                    session.logs.append(f"[ERROR] Not enough space for {dest_name}: needs {format_size(size_bytes)}, {format_size(free_bytes)} free.")
-                    continue
 
+                temp_zso_path = None
+                push_path = orig_fpath
                 try:
-                    if is_fat32 and config.split_fat32 and size_bytes > FAT32_MAX_FILE and fpath.lower().endswith('.iso') and raw_id:
+                    # Compress one game at a time into %TEMP% and delete immediately after copying to OPL
+                    if will_compress:
+                        if not zso_temp_dir:
+                            zso_temp_dir = tempfile.mkdtemp(prefix="ps2_zso_stage_")
+                        session.logs.append(f"Compressing: {os.path.basename(orig_fpath)}...")
+                        temp_zso_path = os.path.join(zso_temp_dir, f"game_{idx_g}.zso")
+                        with AnsiSafeFile(orig_fpath) as safe_in:
+                            rc_c, canc_c = await run_tool([ziso_exe, "-c", "2", "-i", safe_in, "-o", temp_zso_path], session, "ZISO", stream=True)
+                        if canc_c or session.cancel_requested:
+                            session.logs.append("[SYSTEM] ⚠️ Queue aborted by user (Compression stopped).")
+                            break
+                        if rc_c == 0 and os.path.exists(temp_zso_path) and os.path.getsize(temp_zso_path) > 0:
+                            zso_sz = os.path.getsize(temp_zso_path)
+                            total_orig_bytes += orig_size_bytes
+                            total_comp_bytes += zso_sz
+                            comp_count += 1
+                            saved = max(0, orig_size_bytes - zso_sz)
+                            pct = round((saved / orig_size_bytes) * 100, 1) if orig_size_bytes > 0 else 0.0
+                            session.logs.append(f"[SUCCESS] Compressed {os.path.basename(orig_fpath)} to .ZSO (saved {format_size(saved)}, -{pct}%)")
+                            push_path = temp_zso_path
+                        else:
+                            remove_quietly(temp_zso_path)
+                            temp_zso_path = None
+                            session.logs.append(f"[WARN] .ZSO compression failed for {os.path.basename(orig_fpath)} (exit code {rc_c}); falling back to original .ISO.")
+                            # Recompute destination filename with original extension so we never write an ISO as .zso
+                            fallback_ext = os.path.splitext(orig_fpath)[1].lower()
+                            dest_name = compute_dest_filename(orig_fpath, clean_id, raw_id, config.enable_rename, config.rename_id, ext_override=fallback_ext)
+                            dest_file = os.path.join(dest_dir, dest_name)
+                            if os.path.exists(dest_file):
+                                session.logs.append(f"[SKIP] {dest_name} already exists in {subfolder}, not overwriting.")
+                                continue
+
+                    size_bytes = os.path.getsize(push_path)
+                    free_bytes = shutil.disk_usage(dest_dir).free
+                    if free_bytes < size_bytes:
+                        session.logs.append(f"[ERROR] Not enough space for {dest_name}: needs {format_size(size_bytes)}, {format_size(free_bytes)} free.")
+                        continue
+
+                    if is_fat32 and config.split_fat32 and size_bytes > FAT32_MAX_FILE and push_path.lower().endswith('.iso') and raw_id:
                         game_title = lookup_title(clean_id) or to_ascii_safe(os.path.splitext(os.path.basename(orig_fpath))[0])
                         session.logs.append(f"[FAT32] {dest_name} is {format_size(size_bytes)} (>4GB limit). Splitting into USBUtil (ul.cfg) 1GB chunks...")
-                        num_parts = await loop.run_in_executor(None, split_iso_to_ul, fpath, dst, raw_id, game_title, None)
+                        num_parts = await loop.run_in_executor(None, split_iso_to_ul, push_path, dst, raw_id, game_title, None)
                         pushed += 1
                         session.logs.append(f"[SUCCESS] Split {dest_name} into {num_parts} ul.cfg part(s) on OPL Root.")
                     else:
                         part_file = dest_file + ".part"
                         try:
-                            await loop.run_in_executor(None, shutil.copy2, fpath, part_file)
+                            await loop.run_in_executor(None, shutil.copy2, push_path, part_file)
                             os.replace(part_file, dest_file)
                         except BaseException:
                             remove_quietly(part_file)
                             raise
                         pushed += 1
                         session.logs.append(f"Pushed {dest_name} to {subfolder} folder.")
+                except Exception as e:
+                    session.logs.append(f"[ERROR] Failed pushing {os.path.basename(orig_fpath)}: {e}")
+                    continue
+                finally:
+                    # Immediately free temp .ZSO space before moving to the next game
+                    if temp_zso_path:
+                        remove_quietly(temp_zso_path)
 
-                    await asyncio.sleep(0.1)
-                    if config.auto_cfg and raw_id and not session.cancel_requested:
+                await asyncio.sleep(0.1)
+                if config.auto_cfg and raw_id and not session.cancel_requested:
+                    try:
                         wrote_cfg = await loop.run_in_executor(None, generate_opl_cfg_sync, dst, raw_id, clean_id, False)
                         if wrote_cfg:
                             session.logs.append(f"  -> Generated OPL config: CFG/{raw_id}.cfg")
+                    except Exception as e:
+                        session.logs.append(f"[ERROR] Failed generating CFG for {raw_id}: {e}")
 
-                    if config.auto_art and raw_id and not session.cancel_requested:
+                if config.auto_art and raw_id and not session.cancel_requested:
+                    try:
                         session.logs.append(f"Scraping art for {raw_id}...")
                         downloaded_count = await loop.run_in_executor(None, fetch_all_art_sync, raw_id, art_p)
                         session.logs.append(f"  -> Successfully fetched artwork assets for {raw_id} ({downloaded_count} new files).")
                         await asyncio.sleep(0.1)
-                except Exception as e:
-                    session.logs.append(f"[ERROR] Failed pushing: {e}")
+                    except Exception as e:
+                        session.logs.append(f"[ERROR] Failed scraping art for {raw_id}: {e}")
+
+            if comp_count > 0 and total_orig_bytes > 0:
+                total_saved = max(0, total_orig_bytes - total_comp_bytes)
+                total_pct = round((total_saved / total_orig_bytes) * 100, 1)
+                session.logs.append(f"[SUCCESS] 💾 Total Storage Saved: {format_size(total_saved)} ({total_pct}% reduction across {comp_count} game(s))")
 
             session.logs.append(f"=== QUEUE COMPLETE: {pushed} GAMES PUSHED ===")
         else: session.logs.append("=== QUEUE ABORTED ===")

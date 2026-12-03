@@ -1,6 +1,6 @@
-# 🎮 PS2 ISO Manager v2.2 — Open PS2 Loader (OPL) Suite
+# 🎮 PS2 ISO Manager v2.2.1 — Open PS2 Loader (OPL) Suite
 
-![Version](https://img.shields.io/badge/Version-2.2-0ea5e9?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-2.2.1-0ea5e9?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0051cc?style=for-the-badge&logo=windows)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)

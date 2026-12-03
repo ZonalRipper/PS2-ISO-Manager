@@ -11,7 +11,7 @@ from typing import Callable, Dict, Optional, Tuple
 
 from ps2_utility.core import format_size
 
-APP_VERSION = "2.2"
+APP_VERSION = "2.2.1"
 GITHUB_OWNER = "ZonalRipper"
 GITHUB_REPO = "PS2-ISO-Manager"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
